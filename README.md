@@ -88,12 +88,48 @@ dashboard via `browserstack_executor: setSessionStatus`.
   [PASSED] Safari-iPhone15        articles=5 spanish=True
 ```
 
-Two things to know if you edit the matrix. Capability values have to match
-BrowserStack's catalog exactly — `Safari 17.0` on Sonoma isn't a real pairing
-and fails with the unhelpful `Could not start Browser / Emulator`; check
+If you edit the matrix, capability values have to match BrowserStack's catalog
+exactly — `Safari 17.0` on Sonoma isn't a real pairing and fails with the
+unhelpful `Could not start Browser / Emulator`. Check
 `api.browserstack.com/automate/browsers.json` rather than guessing a version.
-And parallel load trips El País's rate limiting, so session starts are
-staggered and the landing page load is retried.
+
+### Why sessions sometimes fail
+
+El País sits behind **DataDome** bot protection, which scores each visitor and
+challenges anything it distrusts. Sessions driven from a cloud grid come from
+datacenter IPs, which score badly. When a session is challenged the article URL
+returns HTTP 403 and the browser is redirected to `geo.captcha-delivery.com`,
+so the page that loads is a CAPTCHA rather than the article — the body text the
+script waits for never appears, and it times out after retrying.
+
+The effect is uneven across the matrix. Over six runs, every CAPTCHA landed on
+the Samsung Galaxy S23; the Windows and iOS sessions were never challenged:
+
+| Run | Galaxy CAPTCHA hits | 403s | Galaxy result |
+|---|---|---|---|
+| 1 | 18 | 13 | passed |
+| 2 | 5 | 3 | failed |
+| 3 | 2 | 1 | failed |
+| 4 | 0 | 13 | passed — all 5 green |
+| 5 | 25 | 16 | failed |
+| 6 | 22 | 15 | failed |
+
+Run 4 is the difference between a soft block and a hard one. The Galaxy still
+took 13 × 403, but DataDome never escalated to a CAPTCHA, so the retries did
+their job and the article eventually served. A 403 is recoverable; a CAPTCHA
+is not, because there is no article behind it to retry into.
+
+Two caveats on reading that table. Safari sessions return near-empty console
+logs, so a zero for macOS or iOS is "not observable" rather than "not
+challenged". And the counts come from browser console logs via the BrowserStack
+API, not from the script itself.
+
+Mitigations in the code — staggered session starts, paced requests, retries
+with backoff — lower how hard the site is hit and therefore the odds of being
+escalated. They cannot eliminate it: whether a given session is challenged is
+DataDome's call, not the script's. Failures are contained rather than fatal, so
+one blocked session reports `failed` with its article count while the other
+four finish normally.
 
 ## Tests
 
@@ -117,8 +153,9 @@ Things the live site forces, which aren't obvious from the code alone:
   text and extraction falls back to `textContent`.
 - Photo-gallery pieces have no `<p>` tags at all; their text is in the
   standfirst and figcaptions, hence the selector chain.
-- Loading articles back to back gets you an anti-bot interstitial, so requests
-  are paced and retried.
+- Loading articles back to back gets you a DataDome interstitial instead of the
+  article, so requests are paced and retried (see *Why sessions sometimes
+  fail*).
 - Cover image URLs carry query strings and mixed-case extensions
   (`.JPG?auth=...`), so the type comes from the path and Content-Type rather
   than a substring check.
@@ -138,3 +175,8 @@ Things the live site forces, which aren't obvious from the code alone:
 - The keyless translation fallback is an unofficial endpoint. If it rate
   limits, translation degrades to returning the original Spanish and logs a
   warning. Set `RAPIDAPI_KEY` to avoid that.
+- Cross-browser runs are not deterministic, because DataDome decides per
+  session whether to challenge. A given run may come back 5/5 or 3/5 with no
+  code change between them. This is a property of scraping a bot-protected site
+  from a cloud grid, not something the script can resolve — a site you own, or
+  one without bot protection, would run consistently.
